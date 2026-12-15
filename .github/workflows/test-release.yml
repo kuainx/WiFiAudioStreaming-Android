@@ -1,0 +1,120 @@
+name: Build Android APK test
+
+# 临时编译测试：只构建一次 unsigned release APK，手动触发。
+# 不做 tag/CHANGELOG/licence 校验，不跑 lint，不重建 IzzyOnDroid，
+# 不比较可复现性，不打包源码，不创建 Release。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit to build (empty = current branch)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: build-android-test-${{ inputs.ref || github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  APP_ID: com.cuscus.wifiaudiostreaming
+  NAME: wifi-audio-streaming-android
+  # Keep these the same as app/build.gradle.kts.
+  NDK_VERSION: "27.2.12479018"
+  CMAKE_VERSION: "3.22.1"
+  PLATFORM: "android-36"
+  BUILD_TOOLS: "35.0.0"
+  CMDLINE_TOOLS_VERSION: "12.0"
+  CMDLINE_TOOLS_URL: https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+  CMDLINE_TOOLS_SHA256: 2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258
+
+jobs:
+  build:
+    name: Build unsigned release APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container:
+      image: debian:bookworm-slim
+    env:
+      ANDROID_HOME: /opt/sdk
+      ANDROID_SDK_ROOT: /opt/sdk
+      JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+      TZ: UTC
+    steps:
+      - name: Install build tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          mkdir -p /usr/share/man/man1
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git wget unzip tzdata openjdk-17-jdk-headless
+          java -version
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          path: wfas
+          persist-credentials: false
+
+      - name: Install the Android SDK, NDK and CMake
+        run: |
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          wget -q -O /tmp/tools.zip -- "$CMDLINE_TOOLS_URL"
+          sha256sum -c <<< "$CMDLINE_TOOLS_SHA256  /tmp/tools.zip"
+          unzip -q -d "$ANDROID_HOME/cmdline-tools" /tmp/tools.zip
+          mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/$CMDLINE_TOOLS_VERSION"
+          rm /tmp/tools.zip
+          tools="$ANDROID_HOME/cmdline-tools/$CMDLINE_TOOLS_VERSION/bin/sdkmanager"
+          ( yes || true ) | "$tools" --sdk_root="$ANDROID_HOME" --licenses > /dev/null
+          "$tools" --sdk_root="$ANDROID_HOME" --install "build-tools;$BUILD_TOOLS" "cmake;$CMAKE_VERSION" \
+            "ndk;$NDK_VERSION" "platforms;$PLATFORM" > /dev/null
+
+      - name: Build the unsigned release APK
+        working-directory: wfas
+        run: |
+          umask 0022
+          # 临时测试：关闭依赖严格校验，避免 verification-metadata 缺项导致失败。
+          # 如果仓库自带 metadata 完整，可改为：
+          #   cp scripts/gradle-verification-metadata.xml gradle/verification-metadata.xml
+          #   ./gradlew clean assembleRelease --dependency-verification=strict ...
+          rm -f gradle/verification-metadata.xml
+          ./gradlew clean assembleRelease \
+            --dependency-verification=off \
+            --no-build-cache --no-configuration-cache --no-daemon
+
+      - name: Name and hash the APK
+        id: apk
+        working-directory: wfas
+        run: |
+          short="$(git rev-parse --short HEAD)"
+          name="$NAME-$short-unsigned.apk"
+          cp app/build/outputs/apk/release/app-release-unsigned.apk "$GITHUB_WORKSPACE/$name"
+          sha=$(sha256sum "$GITHUB_WORKSPACE/$name" | cut -d ' ' -f 1)
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          {
+            echo "### $name"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| SHA-256 | \`$sha\` |"
+            echo "| Commit | \`$(git rev-parse HEAD)\` |"
+            echo "| JDK | \`$(java -version 2>&1 | head -n 1)\` |"
+            echo "| NDK, CMake | \`$NDK_VERSION\`, \`$CMAKE_VERSION\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the unsigned APK
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          # 相对 workspace；container job 中 github.workspace 是 runner 路径。
+          path: ${{ steps.apk.outputs.name }}
+          archive: false
+          if-no-files-found: error
