@@ -1,8 +1,7 @@
 name: Build Android APK test
 
-# 临时编译测试：只构建一次 unsigned release APK，手动触发。
-# 不做 tag/CHANGELOG/licence 校验，不跑 lint，不重建 IzzyOnDroid，
-# 不比较可复现性，不打包源码，不创建 Release。
+# 临时编译测试：构建一次 unsigned release APK，用临时 debug key 签名后上传。
+# 手动触发；不做 tag/CHANGELOG/licence 校验，不跑 lint，不比较可复现性，不创建 Release。
 
 on:
   workflow_dispatch:
@@ -26,7 +25,6 @@ concurrency:
 env:
   APP_ID: com.cuscus.wifiaudiostreaming
   NAME: wifi-audio-streaming-android
-  # Keep these the same as app/build.gradle.kts.
   NDK_VERSION: "27.2.12479018"
   CMAKE_VERSION: "3.22.1"
   PLATFORM: "android-36"
@@ -37,7 +35,7 @@ env:
 
 jobs:
   build:
-    name: Build unsigned release APK
+    name: Build signed release APK (test)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     container:
@@ -47,6 +45,11 @@ jobs:
       ANDROID_SDK_ROOT: /opt/sdk
       JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
       TZ: UTC
+      # 临时 debug keystore：每次构建现场生成，仅用于测试安装。
+      KEYSTORE_PATH: /tmp/test-debug.keystore
+      KEYSTORE_PASS: android
+      KEY_ALIAS: androiddebugkey
+      KEY_PASS: android
     steps:
       - name: Install build tools
         env:
@@ -81,22 +84,46 @@ jobs:
         working-directory: wfas
         run: |
           umask 0022
+          chmod +x gradlew
           # 临时测试：关闭依赖严格校验，避免 verification-metadata 缺项导致失败。
-          # 如果仓库自带 metadata 完整，可改为：
-          #   cp scripts/gradle-verification-metadata.xml gradle/verification-metadata.xml
-          #   ./gradlew clean assembleRelease --dependency-verification=strict ...
           rm -f gradle/verification-metadata.xml
           ./gradlew clean assembleRelease \
             --dependency-verification=off \
             --no-build-cache --no-configuration-cache --no-daemon
+
+      - name: Generate a temporary debug keystore
+        run: |
+          rm -f "$KEYSTORE_PATH"
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE_PATH" \
+            -storepass "$KEYSTORE_PASS" \
+            -alias "$KEY_ALIAS" \
+            -keypass "$KEY_PASS" \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Sign the APK
+        working-directory: wfas
+        run: |
+          apksigner="$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner"
+          in="app/build/outputs/apk/release/app-release-unsigned.apk"
+          out="app/build/outputs/apk/release/app-release-signed.apk"
+          "$apksigner" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KEYSTORE_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out "$out" \
+            "$in"
+          "$apksigner" verify --verbose --print-certs "$out"
 
       - name: Name and hash the APK
         id: apk
         working-directory: wfas
         run: |
           short="$(git rev-parse --short HEAD)"
-          name="$NAME-$short-unsigned.apk"
-          cp app/build/outputs/apk/release/app-release-unsigned.apk "$GITHUB_WORKSPACE/$name"
+          name="$NAME-$short-signed.apk"
+          cp app/build/outputs/apk/release/app-release-signed.apk "$GITHUB_WORKSPACE/$name"
           sha=$(sha256sum "$GITHUB_WORKSPACE/$name" | cut -d ' ' -f 1)
           echo "name=$name" >> "$GITHUB_OUTPUT"
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
@@ -107,14 +134,14 @@ jobs:
             echo "|---|---|"
             echo "| SHA-256 | \`$sha\` |"
             echo "| Commit | \`$(git rev-parse HEAD)\` |"
+            echo "| Signed with | temporary debug key (test only) |"
             echo "| JDK | \`$(java -version 2>&1 | head -n 1)\` |"
             echo "| NDK, CMake | \`$NDK_VERSION\`, \`$CMAKE_VERSION\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload the unsigned APK
+      - name: Upload the signed APK
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          # 相对 workspace；container job 中 github.workspace 是 runner 路径。
           path: ${{ steps.apk.outputs.name }}
           archive: false
           if-no-files-found: error
